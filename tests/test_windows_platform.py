@@ -42,11 +42,12 @@ def windows_platform(monkeypatch):
 def win(monkeypatch):
     """Mocked Win32 desktop state."""
     st = SimpleNamespace(fg=4242, quns=W.QUNS_ACCEPTS_NOTIFICATIONS, idle=1500,
-                         power=W.decode_power_status(0, 1, 77))
+                         power=W.decode_power_status(0, 1, 77), energy=None)
     monkeypatch.setattr(W, "foreground_pid", lambda: st.fg)
     monkeypatch.setattr(W, "notification_state", lambda: st.quns)
     monkeypatch.setattr(W, "idle_ms", lambda: st.idle)
     monkeypatch.setattr(W, "system_power_status", lambda: st.power)
+    monkeypatch.setattr(W, "battery_energy", lambda: st.energy)     # never the real driver
     return st
 
 
@@ -140,6 +141,20 @@ def test_battery_reading(win):
     assert b.read().status == "Full"
 
 
+def test_battery_energy_and_power_from_the_driver(win, monkeypatch):
+    """(benchmark) remaining mWh / rate mW → energy_wh / power_w, like Linux sysfs;
+    a driver error leaves them None (the percent reading still works)."""
+    b = sources.WindowsBatterySource()
+    win.energy = W.BatteryEnergy(remaining_mwh=41_250, full_mwh=50_000, rate_mw=-8_400)
+    r = b.read(b.discover())
+    assert (r.percent, r.energy_wh, r.power_w, r.status) == (77.0, 41.25, 8.4, "Discharging")
+    win.energy = W.BatteryEnergy(remaining_mwh=41_250, full_mwh=None, rate_mw=None)
+    assert (b.read().energy_wh, b.read().power_w) == (41.25, None)
+    monkeypatch.setattr(W, "battery_energy", MagicMock(side_effect=OSError(5, "denied")))
+    r = b.read()
+    assert (r.percent, r.energy_wh, r.power_w) == (77.0, None, None)
+
+
 def test_desktop_without_battery(win):
     win.power = W.decode_power_status(1, 128, 255)
     b = sources.WindowsBatterySource()
@@ -150,6 +165,7 @@ def test_desktop_without_battery(win):
 
 def test_battery_falls_back_to_psutil(monkeypatch):
     monkeypatch.setattr(W, "system_power_status", MagicMock(side_effect=OSError(1, "x")))
+    monkeypatch.setattr(W, "battery_energy", lambda: None)
     import psutil
     monkeypatch.setattr(psutil, "sensors_battery",
                         lambda: SimpleNamespace(percent=63, power_plugged=False), raising=False)

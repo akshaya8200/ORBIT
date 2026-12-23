@@ -210,6 +210,175 @@ def system_power_status() -> PowerStatus:
                                s.BatteryLifePercent & 0xFF, s.SystemStatusFlag & 0xFF)
 
 
+# ── Battery energy (battery class driver IOCTLs) ──────────────────────────────
+# GetSystemPowerStatus gives whole percents only: over a 10-minute benchmark
+# phase that is 1–3 steps of rounding noise. The battery driver reports the
+# remaining energy in mWh and the charge/discharge rate in mW, like Linux sysfs
+# energy_now / power_now. (Same calls as Microsoft's "Enumerating battery
+# devices" sample: SetupAPI → CreateFile → IOCTL_BATTERY_QUERY_*.)
+
+_GUID_DEVCLASS_BATTERY = "72631E54-78A4-11D0-BCF7-00AA00B7B32A"
+_DIGCF_PRESENT, _DIGCF_DEVICEINTERFACE = 0x2, 0x10
+_IOCTL_BATTERY_QUERY_TAG = 0x294040
+_IOCTL_BATTERY_QUERY_INFORMATION = 0x294044
+_IOCTL_BATTERY_QUERY_STATUS = 0x29404C
+_BATTERY_SYSTEM_BATTERY = 0x80000000          # not a UPS
+_BATTERY_CAPACITY_RELATIVE = 0x40000000       # units are not mWh
+_BATTERY_UNKNOWN_CAPACITY = 0xFFFFFFFF
+_BATTERY_UNKNOWN_RATE = -0x80000000
+_INVALID_HANDLE = ctypes.c_void_p(-1).value
+
+
+class _GUID(ctypes.Structure):
+    _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16),
+                ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+
+class _SP_DEVICE_INTERFACE_DATA(ctypes.Structure):     # noqa: N801
+    _fields_ = [("cbSize", ctypes.c_uint32), ("InterfaceClassGuid", _GUID),
+                ("Flags", ctypes.c_uint32), ("Reserved", ctypes.c_size_t)]
+
+
+class _BATTERY_QUERY_INFORMATION(ctypes.Structure):    # noqa: N801
+    _fields_ = [("BatteryTag", ctypes.c_uint32), ("InformationLevel", ctypes.c_int32),
+                ("AtRate", ctypes.c_int32)]
+
+
+class _BATTERY_INFORMATION(ctypes.Structure):          # noqa: N801
+    _fields_ = [("Capabilities", ctypes.c_uint32), ("Technology", ctypes.c_ubyte),
+                ("Reserved", ctypes.c_ubyte * 3), ("Chemistry", ctypes.c_ubyte * 4),
+                ("DesignedCapacity", ctypes.c_uint32), ("FullChargedCapacity", ctypes.c_uint32),
+                ("DefaultAlert1", ctypes.c_uint32), ("DefaultAlert2", ctypes.c_uint32),
+                ("CriticalBias", ctypes.c_uint32), ("CycleCount", ctypes.c_uint32)]
+
+
+class _BATTERY_WAIT_STATUS(ctypes.Structure):          # noqa: N801
+    _fields_ = [("BatteryTag", ctypes.c_uint32), ("Timeout", ctypes.c_uint32),
+                ("PowerState", ctypes.c_uint32), ("LowCapacity", ctypes.c_uint32),
+                ("HighCapacity", ctypes.c_uint32)]
+
+
+class _BATTERY_STATUS(ctypes.Structure):               # noqa: N801
+    _fields_ = [("PowerState", ctypes.c_uint32), ("Capacity", ctypes.c_uint32),
+                ("Voltage", ctypes.c_uint32), ("Rate", ctypes.c_int32)]
+
+
+@dataclass(frozen=True)
+class BatteryEnergy:
+    remaining_mwh: int           # summed over system batteries
+    full_mwh: int | None
+    rate_mw: int | None          # negative while discharging; None if unknown
+
+
+_PATHS_CACHE: tuple[float, list[str]] | None = None
+_PATHS_TTL_S = 60.0                                # batteries are rarely hot-plugged
+
+
+def _battery_paths() -> list[str]:
+    import time
+    global _PATHS_CACHE
+    now = time.monotonic()
+    if _PATHS_CACHE is not None and now - _PATHS_CACHE[0] < _PATHS_TTL_S:
+        return _PATHS_CACHE[1]
+    paths = _enum_battery_paths()
+    _PATHS_CACHE = (now, paths)
+    return paths
+
+
+def _enum_battery_paths() -> list[str]:
+    import uuid
+    sa = _dll("setupapi")
+    sa.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    sa.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_void_p,
+                                        ctypes.c_uint32]
+    sa.SetupDiEnumDeviceInterfaces.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                                               ctypes.c_uint32, ctypes.c_void_p]
+    sa.SetupDiGetDeviceInterfaceDetailW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                                    ctypes.c_void_p, ctypes.c_uint32,
+                                                    ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+    sa.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    guid = _GUID.from_buffer_copy(uuid.UUID(_GUID_DEVCLASS_BATTERY).bytes_le)
+    hdev = sa.SetupDiGetClassDevsW(ctypes.byref(guid), None, None,
+                                   _DIGCF_PRESENT | _DIGCF_DEVICEINTERFACE)
+    if not hdev or hdev == _INVALID_HANDLE:
+        raise _err("SetupDiGetClassDevs")
+    paths: list[str] = []
+    try:
+        for i in range(8):                     # laptops have 1–2 batteries
+            did = _SP_DEVICE_INTERFACE_DATA(cbSize=ctypes.sizeof(_SP_DEVICE_INTERFACE_DATA))
+            if not sa.SetupDiEnumDeviceInterfaces(hdev, None, ctypes.byref(guid), i,
+                                                  ctypes.byref(did)):
+                break
+            need = ctypes.c_uint32(0)
+            sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(did), None, 0,
+                                                ctypes.byref(need), None)
+            if need.value < 8:
+                continue
+            buf = ctypes.create_string_buffer(need.value)
+            # SP_DEVICE_INTERFACE_DETAIL_DATA_W.cbSize: 8 on 64-bit, 6 on 32-bit
+            ctypes.c_uint32.from_buffer(buf).value = 8 if ctypes.sizeof(ctypes.c_void_p) == 8 else 6
+            if sa.SetupDiGetDeviceInterfaceDetailW(hdev, ctypes.byref(did), buf, need, None, None):
+                paths.append(ctypes.wstring_at(ctypes.addressof(buf) + 4))
+    finally:
+        sa.SetupDiDestroyDeviceInfoList(hdev)
+    return paths
+
+
+def _ioctl(k32: Any, handle: int, code: int, inp: Any, out: Any) -> bool:
+    got = ctypes.c_uint32(0)
+    return bool(k32.DeviceIoControl(handle, code, ctypes.byref(inp), ctypes.sizeof(inp),
+                                    ctypes.byref(out), ctypes.sizeof(out), ctypes.byref(got), None))
+
+
+def battery_energy() -> BatteryEnergy | None:
+    """Remaining energy (mWh) and rate (mW) of the system batteries, or None when no
+    battery reports absolute capacities. Raises OSError if the device list fails."""
+    k32 = _dll("kernel32")
+    k32.CreateFileW.restype = ctypes.c_void_p
+    k32.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                                ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k32.DeviceIoControl.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p,
+                                    ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
+                                    ctypes.POINTER(ctypes.c_uint32), ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+    remaining = full = rate = 0
+    found = rate_known = full_known = False
+    for path in _battery_paths():
+        h = k32.CreateFileW(path, 0x80000000 | 0x40000000, 0x1 | 0x2, None, 3, 0x80, None)
+        if not h or h == _INVALID_HANDLE:
+            continue
+        try:
+            wait, tag = ctypes.c_uint32(0), ctypes.c_uint32(0)
+            if not _ioctl(k32, h, _IOCTL_BATTERY_QUERY_TAG, wait, tag) or not tag.value:
+                continue
+            info = _BATTERY_INFORMATION()
+            q = _BATTERY_QUERY_INFORMATION(BatteryTag=tag.value, InformationLevel=0)  # BatteryInformation
+            if not _ioctl(k32, h, _IOCTL_BATTERY_QUERY_INFORMATION, q, info):
+                continue
+            if not info.Capabilities & _BATTERY_SYSTEM_BATTERY \
+                    or info.Capabilities & _BATTERY_CAPACITY_RELATIVE:
+                continue
+            st = _BATTERY_STATUS()
+            if not _ioctl(k32, h, _IOCTL_BATTERY_QUERY_STATUS,
+                          _BATTERY_WAIT_STATUS(BatteryTag=tag.value), st):
+                continue
+            if st.Capacity == _BATTERY_UNKNOWN_CAPACITY:
+                continue
+            found = True
+            remaining += st.Capacity
+            if info.FullChargedCapacity not in (0, _BATTERY_UNKNOWN_CAPACITY):
+                full += info.FullChargedCapacity
+                full_known = True
+            if st.Rate != _BATTERY_UNKNOWN_RATE:
+                rate += st.Rate
+                rate_known = True
+        finally:
+            k32.CloseHandle(h)
+    if not found:
+        return None
+    return BatteryEnergy(remaining, full if full_known else None, rate if rate_known else None)
+
+
 # ── Handles, mutex, events ────────────────────────────────────────────────────
 
 def close_handle(handle: int | None) -> None:

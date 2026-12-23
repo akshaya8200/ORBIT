@@ -171,8 +171,23 @@ class WindowsBatterySource:
             status = "Not charging"
         else:
             status = "Unknown"
-        return BatteryReading(percent=round(st.percent, 2), energy_wh=None, power_w=None,
+        energy_wh, power_w = _energy()
+        return BatteryReading(percent=round(st.percent, 2), energy_wh=energy_wh, power_w=power_w,
                               status=status, on_ac=st.on_ac)
+
+
+def _energy() -> tuple[float | None, float | None]:
+    """(remaining Wh, |rate| W) from the battery driver, like Linux energy_now / power_now;
+    (None, None) when the driver doesn't report absolute capacities."""
+    try:
+        e = win32.battery_energy()
+    except Exception as exc:
+        logger.debug("battery energy query failed: %s", exc)
+        return None, None
+    if e is None:
+        return None, None
+    power = abs(e.rate_mw) / 1000.0 if e.rate_mw is not None else None
+    return round(e.remaining_mwh / 1000.0, 4), (round(power, 3) if power is not None else None)
 
 
 # ── Network ───────────────────────────────────────────────────────────────────

@@ -13,13 +13,14 @@ then produces a Markdown report with:
 How it works
 ────────────
 Phase A (baseline)  — run for --duration-minutes with Orbit STOPPED
-                       and collect raw battery readings from sysfs.
+                       and collect raw battery readings.
 Phase B (active)    — restart Orbit, run for same duration, collect.
 
-Both phases sample /sys/class/power_supply/BAT*/capacity every
---sample-interval seconds, then compute a linear regression slope
-(% per second) to get a stable drain rate estimate free of short-term
-noise.
+Both phases read the battery through the platform layer every
+--sample-interval seconds (Linux: /sys/class/power_supply energy/charge
+counters; Windows: the battery driver's remaining mWh and rate), then compute
+a linear regression slope to get a stable drain rate estimate free of
+short-term noise.
 
 Usage
 ─────
@@ -30,7 +31,7 @@ Usage
 
 Output
 ──────
-    data/runtime/evaluation_report.md    (written automatically)
+    <runtime dir>/evaluation_report.md   (data/runtime on Linux, %LOCALAPPDATA%\\Orbit on Windows)
 """
 
 from __future__ import annotations
@@ -55,18 +56,33 @@ _PROJECT_ROOT = _HERE.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from collector.battery import find_batteries, read_battery  # noqa: E402
-from core.paths import DAEMON_PID, DAEMON_UNIT, is_daemon_cmdline  # noqa: E402
-_REPORT_PATH = _PROJECT_ROOT / "data" / "runtime" / "evaluation_report.md"
-_RESULTS_JSON = _PROJECT_ROOT / "data" / "runtime" / "benchmark_results.json"
+from core.paths import (  # noqa: E402
+    DAEMON_PID, DAEMON_UNIT, PROD_DB, RUNTIME_DIR, SANDBOX_DB, is_daemon_cmdline,
+)
+_REPORT_PATH = RUNTIME_DIR / "evaluation_report.md"
+_RESULTS_JSON = RUNTIME_DIR / "benchmark_results.json"
+_DAEMON_SCRIPT = _PROJECT_ROOT / "tools" / "orbit_daemon.py"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Battery helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
+def find_batteries() -> list[Path]:
+    """The system batteries, from the platform layer (Linux: BAT0/BAT1/… in sysfs;
+    Windows: one combined system battery)."""
+    from orbit_platform import get_platform
+    return get_platform().battery.discover("auto")
+
+
+def read_battery(paths: list[Path] | None = None):
+    """A BatteryReading from the platform layer (percent, energy Wh, power W, AC)."""
+    from orbit_platform import get_platform
+    return get_platform().battery.read(paths)
+
+
 def _find_battery() -> Optional[Path]:
-    """First system battery (BAT0/BAT1/…); see collector/battery.py."""
+    """First system battery."""
     bats = find_batteries()
     return bats[0] if bats else None
 
@@ -327,7 +343,8 @@ def generate_report(
         "---",
         "",
         "> **Methodology**: Drain = least-squares slope of the battery energy counter (W) and of",
-        "> the capacity percentage (%/h), sampled from sysfs. Both phases must run on battery.",
+        "> the capacity percentage (%/h), read from the OS battery counters (Linux sysfs, the",
+        "> Windows battery driver). Both phases must run on battery.",
         "> Short measurement windows and AC power may reduce accuracy.",
         "> Run for at least 10 minutes per phase for reliable results.",
     ]
@@ -359,6 +376,11 @@ def _pid_cmdline(pid: int) -> list[str]:
     try:
         return Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace").split("\0")
     except OSError:
+        pass
+    try:                                   # Windows / no procfs
+        import psutil
+        return psutil.Process(pid).cmdline()
+    except Exception:
         return []
 
 
@@ -383,9 +405,28 @@ def _daemon_running() -> bool:
     return _systemd_active() or _local_pid() is not None
 
 
+def _wait_stopped(seconds: float) -> bool:
+    for _ in range(int(seconds / 0.2)):
+        if not _daemon_running():
+            return True
+        time.sleep(0.2)
+    return not _daemon_running()
+
+
 def _daemon_stop() -> bool:
-    """Stop whichever Orbit daemon runs (systemd unit or run_local.sh). True if stopped."""
+    """Stop whichever Orbit daemon runs (service or local runner). True if stopped."""
     logger.info("Stopping Orbit daemon...")
+    if sys.platform == "win32":
+        # Graceful: the named stop event (the daemon undoes every restriction on exit).
+        # Never os.kill here: on Windows that is TerminateProcess, with no cleanup.
+        # A clean exit (code 0) is not restarted by the "Orbit" logon task.
+        if _daemon_running():
+            subprocess.run([sys.executable, str(_DAEMON_SCRIPT), "--stop", "--timeout", "20"],
+                           capture_output=True, timeout=60, creationflags=0x08000000)
+        stopped = _wait_stopped(10)
+        if not stopped:
+            logger.error("Orbit daemon is still running — the baseline would be invalid.")
+        return stopped
     if _systemd_active():
         subprocess.run(["systemctl", "--user", "stop", DAEMON_UNIT], capture_output=True, timeout=30)
     pid = _local_pid()
@@ -403,6 +444,17 @@ def _daemon_stop() -> bool:
 
 def _daemon_start() -> bool:
     logger.info("Starting Orbit daemon...")
+    if sys.platform == "win32":
+        # run_local.ps1 restart-daemon: runs the "Orbit" logon task when installed,
+        # else starts a local daemon
+        from orbit_platform import get_platform
+        subprocess.run(get_platform().service_host.restart_command(DAEMON_UNIT),
+                       capture_output=True, timeout=120, creationflags=0x08000000)
+        for _ in range(50):
+            if _daemon_running():
+                return True
+            time.sleep(0.2)
+        return _daemon_running()
     if _systemd_installed():
         subprocess.run(["systemctl", "--user", "start", DAEMON_UNIT], timeout=30)
     else:
@@ -429,7 +481,7 @@ def main(argv: list[str] | None = None) -> None:
         help="Battery sampling interval in seconds (default: 30)"
     )
     parser.add_argument(
-        "--db", default=str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"),
+        "--db", default=str(SANDBOX_DB),
         help="Path to Orbit runtime DB for throttle stats"
     )
     parser.add_argument(
@@ -450,7 +502,7 @@ def main(argv: list[str] | None = None) -> None:
         format="%(asctime)s [%(levelname)s] %(message)s",
     )
 
-    _PROJECT_ROOT.joinpath("data/runtime").mkdir(parents=True, exist_ok=True)
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
 
     # ── Report-only mode ──────────────────────────────────────────────────────
     if args.report_only:
@@ -473,7 +525,7 @@ def main(argv: list[str] | None = None) -> None:
     bat = _find_battery()
     if not bat:
         logger.error(
-            "No battery detected (running on desktop or battery sysfs missing). "
+            "No battery detected (a desktop, or the OS reports no battery). "
             "Battery benchmarking is only meaningful on a laptop."
         )
         sys.exit(1)
@@ -496,10 +548,10 @@ def main(argv: list[str] | None = None) -> None:
     db_path = Path(args.db)
 
     # Dynamically select db path if default is used and systemd is installed
-    if args.db == str(_PROJECT_ROOT / "data" / "runtime" / "sandbox.db"):
+    if args.db == str(SANDBOX_DB):
         if _systemd_installed():
-            db_path = _PROJECT_ROOT / "data" / "runtime" / "orbit.db"
-            logger.info("Systemd service detected. Benchmarking on production DB: %s", db_path)
+            db_path = PROD_DB
+            logger.info("Installed service detected. Benchmarking on production DB: %s", db_path)
         else:
             logger.info("Local environment detected. Benchmarking on test DB: %s", db_path)
 
@@ -528,6 +580,9 @@ def main(argv: list[str] | None = None) -> None:
             _daemon_start()
             sys.exit(1)
         logger.info("Phase A done. Drain: %s%%/hr", _fmt(baseline_result.get("drain_rate_pct_per_hour"), ".3f"))
+        if _daemon_running():
+            logger.warning("The Orbit daemon came back during the baseline (a service restart?) — "
+                           "Phase A may not be a clean 'Orbit OFF' measurement.")
 
     # ── Phase B: Active ────────────────────────────────────────────────────────
     logger.info("=" * 60)

@@ -485,6 +485,7 @@ def _live_daemon(tmp_path, monkeypatch, fg_pid=None, enabled=True):
     monkeypatch.setattr(W, "notification_state", lambda: W.QUNS_ACCEPTS_NOTIFICATIONS)
     monkeypatch.setattr(W, "idle_ms", lambda: 600_000)
     monkeypatch.setattr(W, "system_power_status", lambda: W.decode_power_status(0, 1, 50))
+    monkeypatch.setattr(W, "battery_energy", lambda: None)            # never the real driver
     monkeypatch.setattr(audio, "available", lambda: (True, None))
     monkeypatch.setattr(audio, "active_session_pids", lambda: set())
     monkeypatch.setattr(sources, "net_online", lambda: True)

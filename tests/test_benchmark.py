@@ -333,3 +333,37 @@ def test_measure_phase_too_few_samples_returns_none_drain(tmp_path):
         res = measure_phase("P", duration_s=20, sample_interval=10, bat_path=bat)
     assert res == {"phase": "P", "drain_rate_pct_per_hour": None, "samples": []}
 
+
+
+# ── platform layer (Windows port) ─────────────────────────────────────────────
+
+def test_battery_comes_from_the_platform_layer(monkeypatch):
+    """No sysfs on Windows: discover/read go through get_platform().battery."""
+    from types import SimpleNamespace
+    import orbit_platform
+    from collector.battery import BatteryReading
+    reading = BatteryReading(61.0, 30.5, 9.2, "Discharging", False)
+    fake = SimpleNamespace(discover=lambda configured="auto": [Path("GetSystemPowerStatus")],
+                           read=lambda paths=None: reading)
+    monkeypatch.setattr(orbit_platform, "get_platform", lambda: SimpleNamespace(battery=fake))
+    assert benchmark._find_battery() == Path("GetSystemPowerStatus")
+    assert benchmark.read_battery([Path("GetSystemPowerStatus")]) is reading
+
+
+def test_windows_stop_is_graceful_never_os_kill(monkeypatch):
+    """On Windows os.kill = TerminateProcess (no cleanup): the benchmark must use --stop."""
+    running = {"v": True}
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        running["v"] = False
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    from types import SimpleNamespace
+    monkeypatch.setattr(benchmark.sys, "platform", "win32")
+    monkeypatch.setattr(benchmark, "_daemon_running", lambda: running["v"])
+    monkeypatch.setattr(benchmark.subprocess, "run", fake_run)
+    monkeypatch.setattr(benchmark.os, "kill", lambda *a: pytest.fail("os.kill used on Windows"))
+    assert benchmark._daemon_stop() is True
+    assert calls and calls[0][1].endswith("orbit_daemon.py") and "--stop" in calls[0]
