@@ -694,3 +694,64 @@ def test_tray_view_is_shared_by_both_backends():
     v = tray.tray_view({"running": False, "active_procs": 0}, "live")
     assert v.icon == "orbit-idle" and tray._icon_png(v.icon).name == "orbit-idle.png"
     assert tray._icon_png("orbit-nonexistent").name == "orbit.png"
+
+
+def test_stop_request_is_heard_while_the_daemon_is_still_starting(monkeypatch, tmp_path):
+    """(benchmark on a laptop) `--stop` during start-up (model load …) answered "no running
+    daemon": the stop event only existed once OrbitDaemon() had finished. The entry point
+    now watches it right after the instance lock and hands the events to the daemon."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
+    import orbit_daemon as entry
+    import core.daemon as core_daemon
+    order: list[str] = []
+
+    def watch_stop(stop, pid_path, done):
+        order.append("watch")
+        stop.set()                                   # a stop request arrives during start-up
+        return object()
+
+    class FakeLock:
+        def acquire(self):
+            order.append("lock")
+            return True
+
+        def release(self):
+            order.append("release")
+
+    seen = {}
+
+    class FakeDaemon:
+        def __init__(self, db_path, **kw):
+            order.append("init")
+            seen.update(kw)
+            self.stop_event = kw["stop_event"]
+
+        def install_signal_handlers(self):
+            pass
+
+        def run(self):
+            order.append("run")
+            seen["stopped_at_run"] = self.stop_event.is_set()
+
+    fake_platform = SimpleNamespace(watch_stop=watch_stop)
+    monkeypatch.setattr(orbit_platform, "get_platform", lambda: fake_platform)
+    monkeypatch.setattr(core_daemon, "InstanceLock", FakeLock)
+    monkeypatch.setattr(core_daemon, "OrbitDaemon", FakeDaemon)
+    monkeypatch.setattr(core_daemon, "setup_logging", lambda *a, **k: None)
+    monkeypatch.setattr(entry, "migrate_legacy_db_name", lambda p: None, raising=False)
+    assert entry.main(["--shadow", "--db", str(tmp_path / "t.db")]) == 0
+    assert order[:3] == ["lock", "watch", "init"]          # listening before the slow init
+    assert seen["stop_watched"] is True and seen["stopped_at_run"] is True
+    assert order[-1] == "release"
+
+
+def test_daemon_does_not_watch_twice_when_the_entry_point_already_does(monkeypatch):
+    import core.daemon as core_daemon
+    from core.daemon import OrbitDaemon
+    monkeypatch.setattr(core_daemon, "stop_signals", lambda: [])   # keep pytest's own handlers
+    calls = []
+    d = OrbitDaemon.__new__(OrbitDaemon)
+    d.platform = SimpleNamespace(watch_stop=lambda *a: calls.append(a))
+    d.stop_event, d.stopped_event, d._stop_watched = threading.Event(), threading.Event(), True
+    d.install_signal_handlers()
+    assert calls == []

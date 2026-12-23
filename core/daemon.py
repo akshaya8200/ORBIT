@@ -198,15 +198,22 @@ class OrbitDaemon:
                  interval: int | None = None, verbose: bool = False,
                  config_watcher: ConfigWatcher | None = None,
                  model: Any = None, probe: Any = None,
-                 platform: Platform | None = None) -> None:
+                 platform: Platform | None = None,
+                 stop_event: threading.Event | None = None,
+                 stopped_event: threading.Event | None = None,
+                 stop_watched: bool = False) -> None:
         self.watcher = config_watcher or ConfigWatcher()
         self.cfg = self.watcher.config
         self.db_path = db_path
         self.cli_shadow = cli_shadow
         self.interval_override = interval
         self.verbose = verbose
-        self.stop_event = threading.Event()
-        self.stopped_event = threading.Event()     # set once teardown has finished
+        # The entry point may pass events it already watches (Windows: the named stop
+        # event is listened to from right after the instance lock, so a stop request
+        # during the slow start-up below — model load etc. — is not lost).
+        self.stop_event = stop_event or threading.Event()
+        self.stopped_event = stopped_event or threading.Event()   # set once teardown has finished
+        self._stop_watched = stop_watched
         # Everything OS-specific (collectors, enforcer, lock) comes from here.
         self.platform = platform or get_platform()
 
@@ -267,7 +274,7 @@ class OrbitDaemon:
         # Platforms without POSIX signals for a background daemon (Windows: a
         # named stop event + console close/logoff/shutdown events) hook in here.
         watch = getattr(getattr(self, "platform", None), "watch_stop", None)
-        if watch is not None:
+        if watch is not None and not getattr(self, "_stop_watched", False):
             try:
                 watch(self.stop_event, DAEMON_PID, self.stopped_event)
             except Exception as exc:

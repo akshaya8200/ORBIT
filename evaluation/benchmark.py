@@ -401,31 +401,83 @@ def _local_pid() -> Optional[int]:
     return pid if is_daemon_cmdline(_pid_cmdline(pid)) else None
 
 
+def _running_reason() -> Optional[str]:
+    """Why Orbit counts as running (for the log), or None if it doesn't."""
+    if _systemd_active():
+        return f"the {DAEMON_UNIT} service/task reports Running"
+    pid = _local_pid()
+    if pid is not None:
+        return f"daemon process {pid} is still alive"
+    return None
+
+
 def _daemon_running() -> bool:
-    return _systemd_active() or _local_pid() is not None
+    return _running_reason() is not None
 
 
 def _wait_stopped(seconds: float) -> bool:
-    for _ in range(int(seconds / 0.2)):
+    deadline = time.monotonic() + seconds
+    while True:
         if not _daemon_running():
             return True
-        time.sleep(0.2)
-    return not _daemon_running()
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
+def _win_force_stop() -> None:
+    """Last resort on Windows, like `run_local.ps1 stop`: end the task / daemon process,
+    then `--cleanup` undoes every restriction it recorded (they are persisted before
+    they are applied, so nothing stays throttled)."""
+    flags = 0x08000000                                  # CREATE_NO_WINDOW
+    if _systemd_installed():
+        from orbit_platform.windows.service import task_name
+        r = subprocess.run(["schtasks", "/End", "/TN", task_name(DAEMON_UNIT)],
+                           capture_output=True, text=True, timeout=30, creationflags=flags)
+        logger.info("schtasks /End → exit %s %s", r.returncode, (r.stdout + r.stderr).strip())
+    pid = _local_pid()
+    if pid is not None:
+        try:
+            import psutil
+            proc = psutil.Process(pid)
+            procs = [proc]
+            parent = proc.parent()                      # the venv's pythonw launcher
+            if parent is not None and is_daemon_cmdline(parent.cmdline()):
+                procs.append(parent)
+            for p in procs:
+                p.kill()
+            psutil.wait_procs(procs, timeout=10)
+            logger.info("Ended daemon process(es) %s.", [p.pid for p in procs])
+        except Exception as exc:
+            logger.warning("Could not end daemon process %s: %s", pid, exc)
+    for db in (PROD_DB, SANDBOX_DB):
+        if db.exists():
+            r = subprocess.run([sys.executable, str(_DAEMON_SCRIPT), "--cleanup", "--db", str(db)],
+                               capture_output=True, text=True, timeout=120, creationflags=flags)
+            logger.info("--cleanup %s → exit %s", db.name, r.returncode)
 
 
 def _daemon_stop() -> bool:
     """Stop whichever Orbit daemon runs (service or local runner). True if stopped."""
     logger.info("Stopping Orbit daemon...")
     if sys.platform == "win32":
-        # Graceful: the named stop event (the daemon undoes every restriction on exit).
-        # Never os.kill here: on Windows that is TerminateProcess, with no cleanup.
-        # A clean exit (code 0) is not restarted by the "Orbit" logon task.
+        # Graceful first: the named stop event (the daemon undoes every restriction on
+        # exit). Never a bare os.kill: on Windows that is TerminateProcess, no cleanup.
         if _daemon_running():
-            subprocess.run([sys.executable, str(_DAEMON_SCRIPT), "--stop", "--timeout", "20"],
-                           capture_output=True, timeout=60, creationflags=0x08000000)
-        stopped = _wait_stopped(10)
+            logger.info("Running because %s.", _running_reason())
+            r = subprocess.run([sys.executable, str(_DAEMON_SCRIPT), "--stop", "--timeout", "20"],
+                               capture_output=True, text=True, timeout=90, creationflags=0x08000000)
+            out = ((getattr(r, "stdout", "") or "") + (getattr(r, "stderr", "") or "")).strip()
+            logger.info("orbit_daemon.py --stop → exit %s: %s", r.returncode, out or "(no output)")
+        if _wait_stopped(10):
+            return True
+        logger.warning("Graceful stop did not take (%s) — ending it and undoing its "
+                       "restrictions (--cleanup).", _running_reason())
+        _win_force_stop()
+        stopped = _wait_stopped(15)
         if not stopped:
-            logger.error("Orbit daemon is still running — the baseline would be invalid.")
+            logger.error("Orbit daemon is still running (%s) — the baseline would be invalid.",
+                         _running_reason())
         return stopped
     if _systemd_active():
         subprocess.run(["systemctl", "--user", "stop", DAEMON_UNIT], capture_output=True, timeout=30)

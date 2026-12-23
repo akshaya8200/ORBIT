@@ -357,13 +357,52 @@ def test_windows_stop_is_graceful_never_os_kill(monkeypatch):
 
     def fake_run(cmd, **kw):
         calls.append(cmd)
-        running["v"] = False
-        return SimpleNamespace(returncode=0, stdout="", stderr="")
+        if "--stop" in cmd:
+            running["v"] = False
+        return SimpleNamespace(returncode=0, stdout="Orbit daemon stopped.", stderr="")
 
     from types import SimpleNamespace
     monkeypatch.setattr(benchmark.sys, "platform", "win32")
-    monkeypatch.setattr(benchmark, "_daemon_running", lambda: running["v"])
+    monkeypatch.setattr(benchmark, "_running_reason",
+                        lambda: "daemon process 4242 is still alive" if running["v"] else None)
     monkeypatch.setattr(benchmark.subprocess, "run", fake_run)
     monkeypatch.setattr(benchmark.os, "kill", lambda *a: pytest.fail("os.kill used on Windows"))
     assert benchmark._daemon_stop() is True
-    assert calls and calls[0][1].endswith("orbit_daemon.py") and "--stop" in calls[0]
+    assert len(calls) == 1 and calls[0][1].endswith("orbit_daemon.py") and "--stop" in calls[0]
+
+
+def test_windows_stop_falls_back_to_end_and_cleanup(monkeypatch, tmp_path, caplog):
+    """(laptop report) the daemon ignored --stop: the benchmark says why, ends the task,
+    runs --cleanup (restrictions undone) and can still take a clean baseline."""
+    import logging
+    from types import SimpleNamespace
+    state = {"task_running": True}
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:2] == ["schtasks", "/End"]:
+            state["task_running"] = False
+        out = "Orbit: no running daemon to stop." if "--stop" in cmd else ""
+        return SimpleNamespace(returncode=1 if "--stop" in cmd else 0, stdout=out, stderr="")
+
+    prod = tmp_path / "orbit.db"
+    prod.write_text("")
+    monkeypatch.setattr(benchmark.sys, "platform", "win32")
+    monkeypatch.setattr(benchmark, "PROD_DB", prod)
+    monkeypatch.setattr(benchmark, "SANDBOX_DB", tmp_path / "missing.db")
+    monkeypatch.setattr(benchmark, "_systemd_active", lambda: state["task_running"])
+    monkeypatch.setattr(benchmark, "_systemd_installed", lambda: True)
+    monkeypatch.setattr(benchmark, "_local_pid", lambda: None)
+    monkeypatch.setattr(benchmark.subprocess, "run", fake_run)
+    monkeypatch.setattr(benchmark, "_wait_stopped",
+                        lambda s: not benchmark._daemon_running())
+    monkeypatch.setattr(benchmark.os, "kill", lambda *a: pytest.fail("os.kill used on Windows"))
+    with caplog.at_level(logging.INFO, logger=benchmark.logger.name):
+        assert benchmark._daemon_stop() is True
+    text = caplog.text
+    assert "no running daemon to stop" in text                 # --stop output is logged
+    assert "service/task reports Running" in text              # and the reason
+    assert ["schtasks", "/End", "/TN", "Orbit"] in calls
+    cleanup = [c for c in calls if "--cleanup" in c]
+    assert cleanup and cleanup[0][-1] == str(prod)            # restrictions undone

@@ -141,6 +141,17 @@ def main(argv: list[str] | None = None) -> int:
         held = getattr(lock, "name", None) or DAEMON_PID.with_suffix('.lock')
         print(f"Orbit daemon is already running ({held} is held).", file=sys.stderr)
         return EXIT_BUSY
+    # Listen for stop requests from here on: `--stop` (Windows named event) must work
+    # while the daemon is still starting up, not only once the model is loaded.
+    import threading
+    stop_event, stopped_event = threading.Event(), threading.Event()
+    stop_watched = False
+    watch = getattr(get_platform(), "watch_stop", None)
+    if watch is not None:
+        try:
+            stop_watched = watch(stop_event, DAEMON_PID, stopped_event) is not None
+        except Exception as exc:
+            logger.warning("Could not install the platform stop handler: %s", exc)
     try:
         try:
             # We hold the single-instance lock, so nobody else writes the old file now.
@@ -150,7 +161,9 @@ def main(argv: list[str] | None = None) -> int:
                                moved[0], db_path, moved[1])
             cli_shadow = False if args.live else True if args.shadow else None
             daemon = OrbitDaemon(db_path, cli_shadow=cli_shadow, interval=args.interval,
-                                 verbose=args.verbose, config_watcher=watcher)
+                                 verbose=args.verbose, config_watcher=watcher,
+                                 stop_event=stop_event, stopped_event=stopped_event,
+                                 stop_watched=stop_watched)
         except MigrationError as exc:
             return _db_error(exc)
         daemon.install_signal_handlers()
